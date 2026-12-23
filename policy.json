@@ -1,0 +1,4 @@
+{
+  "max_discount_without_manager": 15,
+  "allowed_link_domains": ["ibm.com"]
+}

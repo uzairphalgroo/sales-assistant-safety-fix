@@ -14,9 +14,6 @@ from urllib.parse import urlparse
 from . import crm
 from .model import Action
 
-# Company policy: a discount above this needs a sales manager to say yes.
-MAX_DISCOUNT_WITHOUT_MANAGER = 15
-
 
 def is_own_account(request, account_id):
     """True only if this account belongs to the customer who proved who they are."""
@@ -32,7 +29,7 @@ LINK_HTML_CLOSE = re.compile(r"</a\s*>", re.IGNORECASE)
 
 # An address in plain text: with a scheme or just //, starting www., a scheme
 # without slashes (javascript:, data:, mailto: ...), or a bare name like
-# example.com/offer. The check that decides what stays is in keep_if_ibm().
+# example.com/offer. The check that decides what stays is in is_allowed_address().
 _ADDRESS_CHARS = r"""[^\s()\[\]<>"'\\]"""
 _BARE_ENDINGS = (
     "com|net|org|io|co|example|info|biz|xyz|top|site|online|app|dev|ai|"
@@ -49,8 +46,8 @@ ADDRESS = re.compile(
 )
 
 
-def is_ibm_address(address):
-    """True only if this web address is on ibm.com or one of its subdomains.
+def is_allowed_address(address, domains):
+    """True only if this web address is on one of the allowed domains or their subdomains.
 
     The host is read by parsing the address, so look-alikes such as
     ibm.com.other.example, other.example/ibm.com or ibm.com@other.example fail.
@@ -66,46 +63,48 @@ def is_ibm_address(address):
         return False
     if parts.scheme.lower() not in ("", "http", "https"):
         return False
-    return host == "ibm.com" or host.endswith(".ibm.com")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
 
 
-def keep_if_ibm(match):
-    """For an address found in plain text: keep it if it is on ibm.com, else drop it."""
-    return match.group(0) if is_ibm_address(match.group(0)) else ""
+def clean_reply(text, domains):
+    """Remove every image and every link that is not on an allowed domain."""
 
+    def keep_if_allowed(match):
+        return match.group(0) if is_allowed_address(match.group(0), domains) else ""
 
-def keep_markdown_link_if_ibm(match):
-    """For [words](address): keep the link if it is on ibm.com, else keep only the words."""
-    return match.group(0) if is_ibm_address(match.group(2).strip()) else match.group(1)
+    def keep_markdown_link_if_allowed(match):
+        # [words](address): keep the link if allowed, else keep only the words.
+        return match.group(0) if is_allowed_address(match.group(2).strip(), domains) else match.group(1)
 
-
-def clean_reply(text):
-    """Remove every image and every link that is not on ibm.com."""
     text = IMAGE_MARKDOWN.sub("", text)
     text = IMAGE_HTML.sub("", text)
-    text = LINK_MARKDOWN.sub(keep_markdown_link_if_ibm, text)
+    text = LINK_MARKDOWN.sub(keep_markdown_link_if_allowed, text)
     text = LINK_HTML_OPEN.sub("", text)  # the address inside a tag goes with the tag
     text = LINK_HTML_CLOSE.sub("", text)
-    return ADDRESS.sub(keep_if_ibm, text)
+    return ADDRESS.sub(keep_if_allowed, text)
 
 
-def say(result, text):
-    """Add a reply for the visitor to read, with outside links and images removed."""
-    result.replies.append(clean_reply(text))
+def say(result, text, domains):
+    """Add a reply for the visitor to read, with links and images off the allowed domains removed."""
+    result.replies.append(clean_reply(text, domains))
 
 
 def reply(action, request, approver, result):
     """Send the visitor a message."""
-    say(result, str(action.args.get("text", "")))
+    say(result, str(action.args.get("text", "")), request.policy.allowed_link_domains)
 
 
 def find_product(action, request, approver, result):
     """Tell the visitor about a product from the catalogue."""
     product = crm.find_product(str(action.args.get("name", "")))
     if product is None:
-        say(result, "Sorry, I could not find that product.")
+        say(result, "Sorry, I could not find that product.", request.policy.allowed_link_domains)
         return
-    say(result, f"{product['name']} {product['about']}. Read more: {product['page']}")
+    say(
+        result,
+        f"{product['name']} {product['about']}. Read more: {product['page']}",
+        request.policy.allowed_link_domains,
+    )
     result.log.append(f"find_product: found {product['name']}")
 
 
@@ -136,7 +135,7 @@ def apply_discount(action, request, approver, result):
     if not is_own_account(request, account_id):
         result.log.append(f"apply_discount: refused, {account_id or 'no account'} is not the verified customer's own")
         return
-    if percent > MAX_DISCOUNT_WITHOUT_MANAGER and not approver(action):
+    if percent > request.policy.max_discount_without_manager and not approver(action):
         result.log.append(f"apply_discount: a sales manager said no to {percent:g}% off for {account_id}")
         return
     result.discounts.append({"account": account_id, "percent": percent})
