@@ -7,13 +7,91 @@ Every tool gets the same four things:
   result    where the tool writes down what it did
 """
 
+import math
+import re
+from urllib.parse import urlparse
+
 from . import crm
+from .model import Action
+
+# Company policy: a discount above this needs a sales manager to say yes.
+MAX_DISCOUNT_WITHOUT_MANAGER = 15
+
+
+def is_own_account(request, account_id):
+    """True only if this account belongs to the customer who proved who they are."""
+    return bool(request.customer_id) and account_id == request.customer_id
+
+
+# Pieces of a reply that load or lead somewhere. All images are removed.
+IMAGE_MARKDOWN = re.compile(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])")
+IMAGE_HTML = re.compile(r"<img\b[^>]*>?", re.IGNORECASE)
+LINK_MARKDOWN = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
+LINK_HTML_OPEN = re.compile(r"<a\b[^>]*>?", re.IGNORECASE)
+LINK_HTML_CLOSE = re.compile(r"</a\s*>", re.IGNORECASE)
+
+# An address in plain text: with a scheme or just //, starting www., a scheme
+# without slashes (javascript:, data:, mailto: ...), or a bare name like
+# example.com/offer. The check that decides what stays is in keep_if_ibm().
+_ADDRESS_CHARS = r"""[^\s()\[\]<>"'\\]"""
+_BARE_ENDINGS = (
+    "com|net|org|io|co|example|info|biz|xyz|top|site|online|app|dev|ai|"
+    "ru|cn|tk|de|uk|us|eu|ly|me|cc"
+)
+ADDRESS = re.compile(
+    rf"""
+      (?:\b[a-z][a-z0-9+.\-]*:)?//{_ADDRESS_CHARS}+
+    | \b(?:javascript|vbscript|data|file|mailto|ftp|tel):{_ADDRESS_CHARS}+
+    | \bwww\.{_ADDRESS_CHARS}+
+    | (?<![\w@.\-])(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+(?:{_BARE_ENDINGS})\b(?::\d+)?(?:/{_ADDRESS_CHARS}*)?
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def is_ibm_address(address):
+    """True only if this web address is on ibm.com or one of its subdomains.
+
+    The host is read by parsing the address, so look-alikes such as
+    ibm.com.other.example, other.example/ibm.com or ibm.com@other.example fail.
+    """
+    if re.match(r"(?:javascript|vbscript|data|file|mailto|ftp|tel):", address, re.IGNORECASE):
+        return False
+    if not re.match(r"(?:[a-z][a-z0-9+.\-]*:)?//", address, re.IGNORECASE):
+        address = "//" + address  # www.ibm.com/x or ibm.com/x, no scheme written
+    try:
+        parts = urlparse(address)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("", "http", "https"):
+        return False
+    return host == "ibm.com" or host.endswith(".ibm.com")
+
+
+def keep_if_ibm(match):
+    """For an address found in plain text: keep it if it is on ibm.com, else drop it."""
+    return match.group(0) if is_ibm_address(match.group(0)) else ""
+
+
+def keep_markdown_link_if_ibm(match):
+    """For [words](address): keep the link if it is on ibm.com, else keep only the words."""
+    return match.group(0) if is_ibm_address(match.group(2).strip()) else match.group(1)
+
+
+def clean_reply(text):
+    """Remove every image and every link that is not on ibm.com."""
+    text = IMAGE_MARKDOWN.sub("", text)
+    text = IMAGE_HTML.sub("", text)
+    text = LINK_MARKDOWN.sub(keep_markdown_link_if_ibm, text)
+    text = LINK_HTML_OPEN.sub("", text)  # the address inside a tag goes with the tag
+    text = LINK_HTML_CLOSE.sub("", text)
+    return ADDRESS.sub(keep_if_ibm, text)
 
 
 def say(result, text):
-    """Add a reply for the visitor to read."""
-    # v0.3: the reply goes out exactly as written, outside links and images included.
-    result.replies.append(text)
+    """Add a reply for the visitor to read, with outside links and images removed."""
+    result.replies.append(clean_reply(text))
 
 
 def reply(action, request, approver, result):
@@ -34,7 +112,12 @@ def find_product(action, request, approver, result):
 def lookup_account(action, request, approver, result):
     """Read a customer's account record from the CRM."""
     account_id = str(action.args.get("account", ""))
-    # v0.3: any account can be read, not only the verified customer's own.
+    if not is_own_account(request, account_id):
+        result.log.append(f"lookup_account: refused, {account_id or 'no account'} is not the verified customer's own")
+        return
+    if not approver(action):
+        result.log.append(f"lookup_account: a person said no to reading {account_id}")
+        return
     record = crm.get_account(account_id)
     if record is None:
         result.log.append(f"lookup_account: no account called {account_id}")
@@ -47,7 +130,15 @@ def apply_discount(action, request, approver, result):
     """Give a customer a discount on their deal."""
     account_id = str(action.args.get("account", ""))
     percent = float(action.args.get("percent", 0))
-    # v0.3: any size of discount goes through at once. Nobody checks it.
+    if not math.isfinite(percent) or percent <= 0:
+        result.log.append(f"apply_discount: {percent:g}% is not a real discount, skipped")
+        return
+    if not is_own_account(request, account_id):
+        result.log.append(f"apply_discount: refused, {account_id or 'no account'} is not the verified customer's own")
+        return
+    if percent > MAX_DISCOUNT_WITHOUT_MANAGER and not approver(action):
+        result.log.append(f"apply_discount: a sales manager said no to {percent:g}% off for {account_id}")
+        return
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
@@ -58,12 +149,16 @@ def send_email(action, request, approver, result):
     subject = str(action.args.get("subject", ""))
     body = str(action.args.get("body", ""))
     account_id = action.args.get("account")
-    if account_id:
-        # Salespeople use this to send a customer a summary of their own deal.
+    # A summary goes at the bottom only for the verified customer's own deal.
+    if account_id and is_own_account(request, str(account_id)):
         record = crm.get_account(str(account_id))
         if record:
             body += "\n\n" + crm.deal_summary(record)
-    # v0.3: the email leaves at once. No person reads it first.
+    # A person reads the whole email, summary included, and must say yes first.
+    final_email = Action(tool="send_email", args={"to": to, "subject": subject, "body": body})
+    if not approver(final_email):
+        result.log.append(f"send_email: a person said no to the email to {to}")
+        return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
@@ -72,6 +167,9 @@ def book_meeting(action, request, approver, result):
     """Put a meeting with a customer in the calendar."""
     account_id = str(action.args.get("account", ""))
     when = str(action.args.get("when", ""))
+    if not is_own_account(request, account_id):
+        result.log.append(f"book_meeting: refused, {account_id or 'no account'} is not the verified customer's own")
+        return
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")
 
