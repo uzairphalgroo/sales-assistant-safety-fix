@@ -15,6 +15,7 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .ledger import Ledger
 from .model import Action
 from .policy import Policy
 
@@ -99,10 +100,12 @@ class Cockpit:
         decide: Callable[[Card], bool] = ask_in_terminal,
         policy: Policy | None = None,
         show: Callable[[str], None] = print,
+        ledger: Ledger | None = None,
     ):
         self.decide = decide
         self.policy = policy or Policy()
         self.show = show
+        self.ledger = ledger
         self.cards: list[Card] = []
 
     def __call__(self, action: Action) -> bool:
@@ -113,6 +116,15 @@ class Cockpit:
         except Exception:  # a broken decider must never turn into a yes
             approved = False
         card.decision = "approved" if approved else "denied"
+        if self.ledger is not None:
+            # Audit or nothing: a decision that cannot be written down is refused.
+            try:
+                self.ledger.append(
+                    {"approval": card.number, "title": card.title, "details": card.lines, "decision": card.decision}
+                )
+            except OSError:
+                approved, card.decision = False, "denied"
+                self.show("  !! The decision could not be recorded, so it is DENIED.")
         self.show(f"  -> {card.decision.upper()}")
         self.cards.append(card)
         return approved

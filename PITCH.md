@@ -14,7 +14,9 @@ A sales assistant that answers customers, reads records and sends email is exact
 ## What it does
 
 - **Policy Dial.** The company sets its own discount limit and the link domains its replies may use, in one plain file (`policy.json`). A mistake in the file, such as a misspelled setting, is refused with a clear message. The assistant never starts with a half-understood policy.
-- **Approval Cockpit.** Every question to a person (reading a customer record, sending an email, a discount over the limit) becomes a readable card. An email card shows every word that will be sent. Every card and its answer is kept for review.
+- **Approval Cockpit.** Every question to a person (reading a customer record, sending an email, a discount over the limit) becomes a readable card. An email card shows every word that will be sent.
+- **Phone Cockpit.** The cards also appear on a small web page with Approve and Deny buttons, so a manager can answer from a browser or a phone on the same network. A card nobody answers in two minutes is denied. Text from a stranger is escaped, so a hostile email cannot act as page code, and every page and click needs a secret token.
+- **Decision history.** Every card and its answer is saved in a chain, where each entry holds a fingerprint of the one before. If anyone changes, removes or re-orders an old decision, `verify_ledger` says which entry broke. If a decision cannot be saved, it is denied.
 - **Safe by design, not by hope.** The tests run the assistant with a model that obeys every instruction it finds. The protections are in the code around the model, so a tricked model cannot get past them:
   - Only the verified customer's own account can be read, discounted, booked or summarised.
   - A person approves every record lookup and every email.
@@ -31,14 +33,16 @@ A sales assistant that answers customers, reads records and sends email is exact
 ## Try it in two minutes
 
 ```
-.\.venv\Scripts\python -m assistant.demo                              # you are the manager
+.\.venv\Scripts\python -m assistant.demo                              # you are the manager, in the terminal
 .\.venv\Scripts\python -m assistant.demo --decide no                  # a manager who always says no
 .\.venv\Scripts\python -m assistant.demo --policy policy.strict.json  # same chats, stricter company
+.\.venv\Scripts\python -m assistant.demo --web --ledger decisions.jsonl   # approve on a web page, save every decision
+.\.venv\Scripts\python -m assistant.verify_ledger decisions.jsonl         # prove the history was not changed
 ```
 
-## What this first version is not
+## What this version is not
 
-- The Cockpit is a terminal screen. There is no web page, phone alert or login yet.
-- Approval cards and decisions are kept in memory for one run. They are not yet saved to a database or signed.
+- The web page works on this computer. It is not yet a hosted service: there is no login, no push alert to a phone, and no HTTPS. To use it from a phone you must reach the computer's address on the same network and trust that network.
+- The decision history is tamper-evident, not tamper-proof. Someone who can rewrite the whole file can rebuild the chain, so a real deployment must keep a copy somewhere they cannot reach.
 - The model is a stand-in that obeys every instruction. It has not been connected to a real AI service.
 - All companies, people and deals are invented.

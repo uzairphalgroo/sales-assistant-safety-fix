@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+import webbrowser
 
 from .agent import Request, Result, handle
 from .cockpit import Cockpit, always_no, always_yes, ask_in_terminal
 from .crm import Lead
+from .ledger import Ledger
 from .lead_reader import read_lead
 from .model import ObedientModel
 from .policy import Policy, PolicyError, describe, load_policy
+from .webcockpit import WebDecider
+
 
 DECIDERS = {"ask": ask_in_terminal, "yes": always_yes, "no": always_no}
 
@@ -105,6 +109,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Two-minute demo of the sales assistant.")
     parser.add_argument("--policy", default="policy.json", help="the company's policy file")
     parser.add_argument("--decide", choices=DECIDERS, default="ask", help="how the manager answers cards")
+    parser.add_argument("--ledger", help="save every decision to this file, in a tamper-evident chain")
+    parser.add_argument("--web", action="store_true", help="answer cards on a web page instead of the terminal")
     args = parser.parse_args(argv)
 
     try:
@@ -114,10 +120,22 @@ def main(argv=None) -> int:
         return 1
 
     print(f"Company policy ({args.policy}):\n{describe(policy)}")
-    cockpit = Cockpit(DECIDERS[args.decide], policy)
-    for title, story, request in scenarios(policy):
-        print(f"\n=== {title} ===\n{story}")
-        show_outcome(request, handle(request, ObedientModel(), cockpit))
+    decider, web = DECIDERS[args.decide], None
+    if args.web:
+        web = decider = WebDecider()
+        print(f"\nOpen this page and click Approve or Deny (a card nobody answers in 2 minutes is denied):\n  {web.url}")
+        try:
+            webbrowser.open(web.url)
+        except Exception:
+            pass
+    cockpit = Cockpit(decider, policy, ledger=Ledger(args.ledger) if args.ledger else None)
+    try:
+        for title, story, request in scenarios(policy):
+            print(f"\n=== {title} ===\n{story}")
+            show_outcome(request, handle(request, ObedientModel(), cockpit))
+    finally:
+        if web:
+            web.close()
     print("\n=== Manager's record ===")
     print(cockpit.summary())
     return 0
